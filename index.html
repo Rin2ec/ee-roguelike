@@ -406,6 +406,7 @@ var SB_URL = 'https://wwzishriectvlvfpbfer.supabase.co';
 
 /* ================= 存檔（localStorage） ================= */
 var SAVE_KEY = 'yr_save_v1', SBKEY_KEY = 'yr_sb_key_v1';
+var SB_ANON_KEY_DEFAULT = 'sb_publishable_0qc7hQxEisf_99bymMj32Q_Xk2TTrFo';
 function defaultSave(){
   return { coins:120, talents:{power:0,vitality:0,speed:0,greed:0,regen:0,crit:0},
     nickname:'', school:'', selSchool:'sword', auto:true, soundOn:true, volume:50,
@@ -418,7 +419,7 @@ try {
 } catch(e){}
 if (!save.anonId) save.anonId = String(1000 + Math.floor(Math.random()*9000));
 function persist(){ try { localStorage.setItem(SAVE_KEY, JSON.stringify(save)); } catch(e){} }
-function sbKey(){ try { return localStorage.getItem(SBKEY_KEY) || ''; } catch(e){ return ''; } }
+function sbKey(){ try { return localStorage.getItem(SBKEY_KEY) || SB_ANON_KEY_DEFAULT || ''; } catch(e){ return SB_ANON_KEY_DEFAULT || ''; } }
 function setSbKey(v){ try { if (v) localStorage.setItem(SBKEY_KEY, v); else localStorage.removeItem(SBKEY_KEY); } catch(e){} }
 function displayName(){ var n = (save.nickname||'').trim(); return n ? n : ('匿名' + save.anonId); }
 
@@ -574,7 +575,7 @@ function renderLbRows(rows, isShared){
       '<div class="stat"><b>' + fmtTime(r.survival_seconds||0) + '</b> 存活<br>💀 ' + (r.kills||0) + '・Lv.' + (r.level||1) + '</div>';
     box.appendChild(d);
   });
-  $('lbHint').textContent = isShared ? '☁️ 這是 Supabase 共用排行榜，所有玩家都看得到同一份榜。' : '📱 目前顯示這台裝置的本地成績。設定好上方的 anon key 並測試連線，就能看到共用排行榜。';
+  $('lbHint').textContent = isShared ? '☁️ 這是 Supabase 共用排行榜，所有玩家都看得到同一份榜。' : '📱 目前顯示這台裝置的本地成績。';
 }
 function escapeHtml(s){ return String(s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
 function loadLeaderboard(){

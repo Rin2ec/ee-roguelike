@@ -163,6 +163,7 @@
     height:min(72vh,640px); min-height:420px; touch-action:none;
   }
   canvas#cv{ display:block; width:100%; height:100%; }
+  canvas#fx{ position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
   .hud{
     position:absolute; top:0; left:0; right:0; padding:.5rem .6rem;
     display:flex; flex-direction:column; gap:.35rem; pointer-events:none;
@@ -319,6 +320,7 @@
   <div class="stage">
     <div class="canvasbox" id="canvasBox">
       <canvas id="cv"></canvas>
+      <canvas id="fx"></canvas>
       <div class="hud">
         <div class="hudrow">
           <span class="pill timerpill">⏱ <span id="hudTime">00:00</span></span>
@@ -695,16 +697,18 @@ setSbStatus('⏳ 已內嵌共用 anon key，正在確認連線…', 'idle');
 loadLeaderboard();
 </script>
 
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script>
 'use strict';
 /* ================= 遊戲引擎 ================= */
-var cv = $('cv'), ctx = cv.getContext('2d');
+var cv = $('cv');
 var VW = 960, VH = 540;
 function fitCanvas(){
   var box = $('canvasBox');
   var r = box.getBoundingClientRect();
   VW = Math.max(320, Math.floor(r.width)); VH = Math.max(320, Math.floor(r.height));
-  cv.width = VW; cv.height = VH;
+  var fxc = $('fx'); if (fxc) { fxc.width = VW; fxc.height = VH; }
+  if (renderer3 && camera3) { renderer3.setSize(VW, VH, false); camera3.aspect = VW / VH; camera3.updateProjectionMatrix(); }
 }
 window.addEventListener('resize', fitCanvas);
 
@@ -1217,441 +1221,504 @@ function updateHUD(){
   $('autoBtn').classList.toggle('on', !!save.auto);
 }
 
-/* ---------- 繪製 ---------- */
-function draw(){
-  if (!G) return;
-  var shx = G.shake ? (Math.random()*G.shake - G.shake/2) : 0;
-  var shy = G.shake ? (Math.random()*G.shake - G.shake/2) : 0;
-  var camX = G.px - VW/2 + shx, camY = G.py - VH/2 + shy;
-  // 草地
-  ctx.fillStyle = '#79c95f'; ctx.fillRect(0,0,VW,VH);
-  var gs = 64;
-  var x0 = Math.floor(camX/gs)*gs, y0 = Math.floor(camY/gs)*gs;
-  for (var gx=x0; gx<camX+VW+gs; gx+=gs) for (var gy=y0; gy<camY+VH+gs; gy+=gs) {
-    if (((gx/gs)+(gy/gs)) % 2 === 0) { ctx.fillStyle = '#83d168'; ctx.fillRect(gx-camX, gy-camY, gs, gs); }
-    // 草叢與小花（以座標雜湊決定，位置固定不閃爍）
-    var h = Math.abs(Math.sin(gx*12.9898 + gy*78.233) * 43758.5453) % 1;
-    if (h > 0.72) {
-      ctx.strokeStyle = '#4e9e3d'; ctx.lineWidth = 2; ctx.beginPath();
-      var bx = gx-camX+14+(h*97)%36, by = gy-camY+44;
-      ctx.moveTo(bx, by); ctx.lineTo(bx-4, by-9); ctx.moveTo(bx+4, by); ctx.lineTo(bx+5, by-11); ctx.moveTo(bx+8, by); ctx.lineTo(bx+12, by-8); ctx.stroke();
-    } else if (h > 0.62) {
-      ctx.fillStyle = h > 0.67 ? '#ffd93d' : '#ff9ecb';
-      var fx = gx-camX+12+(h*131)%40, fy = gy-camY+12+(h*57)%40;
-      ctx.beginPath(); ctx.arc(fx, fy, 3.2, 0, 7); ctx.fill();
-    }
+/* ---------- 繪製：Three.js 真 2.5D（低多邊形 3D、斜角跟隨鏡頭約 45 度） ---------- */
+var WS = 0.02; // 世界縮放：50px = 1 單位
+var renderer3 = null, scene3 = null, camera3 = null, fxctx = null;
+var heroGroup = null, heroSchoolBuilt = '', heroParts = {};
+var enemyPool = new Map(), projPool = new Map(), gemPool = new Map(), spiritPool = [];
+var decorItems = [], sandItems = [], groundTex = null, heroLight = null, groundMesh3 = null;
+var MATS = {}, GEOS = {}, WHITE_MAT = null, OUTLINE_MAT = null;
+var _v3 = null;
+
+function matFor(color, emissive, opacity){
+  var key = color + '|' + (emissive || '') + '|' + (opacity === undefined ? 1 : opacity);
+  if (!MATS[key]) {
+    var m = new THREE.MeshLambertMaterial({ color: color });
+    if (emissive) m.emissive = new THREE.Color(emissive);
+    if (opacity !== undefined && opacity < 1) { m.transparent = true; m.opacity = opacity; }
+    MATS[key] = m;
   }
-  function SX(x){ return x - camX; } function SY(y){ return y - camY; }
-  // 寶石
-  G.gems.forEach(function(g){
-    var bobY = Math.sin(G.time*4 + g.bob)*2.5;
-    if (g.coin) {
-      ctx.fillStyle = '#ffc21f'; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 2.5;
-      ctx.beginPath(); ctx.arc(SX(g.x), SY(g.y)+bobY, g.r, 0, 7); ctx.fill(); ctx.stroke();
-      ctx.fillStyle = '#b8860b'; ctx.font = '900 9px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('$', SX(g.x), SY(g.y)+bobY+3);
-    } else {
-      ctx.fillStyle = g.v>=10 ? '#e879f9' : g.v>=3 ? '#4cc9f0' : '#67e8f9';
-      ctx.strokeStyle = '#26320f'; ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(SX(g.x), SY(g.y)-g.r+bobY); ctx.lineTo(SX(g.x)+g.r, SY(g.y)+bobY); ctx.lineTo(SX(g.x), SY(g.y)+g.r+bobY); ctx.lineTo(SX(g.x)-g.r, SY(g.y)+bobY);
-      ctx.closePath(); ctx.fill(); ctx.stroke();
-    }
+  return MATS[key];
+}
+function geoFor(name){
+  if (!GEOS[name]) {
+    if (name === 'sph') GEOS[name] = new THREE.SphereGeometry(1, 18, 14);
+    else if (name === 'sphL') GEOS[name] = new THREE.SphereGeometry(1, 10, 8);
+    else if (name === 'box') GEOS[name] = new THREE.BoxGeometry(1, 1, 1);
+    else if (name === 'cyl') GEOS[name] = new THREE.CylinderGeometry(1, 1, 1, 12);
+    else if (name === 'cone') GEOS[name] = new THREE.ConeGeometry(1, 1, 12);
+    else if (name === 'oct') GEOS[name] = new THREE.OctahedronGeometry(1);
+    else if (name === 'ring') GEOS[name] = new THREE.RingGeometry(0.78, 1, 28);
+    else if (name === 'circ') GEOS[name] = new THREE.CircleGeometry(1, 24);
+    else if (name === 'torus') GEOS[name] = new THREE.TorusGeometry(1, 0.28, 8, 18, 4.4);
+    else if (name === 'dodec') GEOS[name] = new THREE.DodecahedronGeometry(1);
+  }
+  return GEOS[name];
+}
+function part(parent, geo, mat, x, y, z, sx, sy, sz, rx, ry, rz){
+  var m = new THREE.Mesh(geoFor(geo), typeof mat === 'string' ? matFor(mat) : mat);
+  m.position.set(x, y, z); m.scale.set(sx, sy, sz);
+  if (rx) m.rotation.x = rx; if (ry) m.rotation.y = ry; if (rz) m.rotation.z = rz;
+  parent.add(m); return m;
+}
+function outline(mesh, s){
+  var o = new THREE.Mesh(mesh.geometry, OUTLINE_MAT);
+  o.scale.setScalar(s || 1.07); mesh.add(o); return o;
+}
+/* 通用可愛臉：大眼睛＋雙層高光＋腮紅，裝在頭部前方（+Z） */
+function addFace(parent, cy, r, eyeColor){
+  [-1, 1].forEach(function(sd){
+    part(parent, 'sph', '#ffffff', sd * r * 0.34, cy + r * 0.04, r * 0.86, r * 0.17, r * 0.21, r * 0.1);
+    part(parent, 'sph', eyeColor || '#33241a', sd * r * 0.34, cy + r * 0.03, r * 0.95, r * 0.115, r * 0.15, r * 0.07);
+    part(parent, 'sph', '#1a1210', sd * r * 0.34, cy + r * 0.0, r * 1.0, r * 0.055, r * 0.075, r * 0.04);
+    part(parent, 'sph', '#ffffff', sd * r * 0.34 - r * 0.045, cy + r * 0.1, r * 1.04, r * 0.045, r * 0.045, r * 0.03);
+    var bl = part(parent, 'sph', matFor('#ff82a0', null, 0.55), sd * r * 0.62, cy - r * 0.22, r * 0.8, r * 0.17, r * 0.1, r * 0.06);
+    bl.material = matFor('#ff82a0', null, 0.55);
   });
-  // 連鎖閃電
-  G.chains.forEach(function(c){
-    ctx.strokeStyle = 'rgba(255,235,120,' + Math.max(0, c.t/0.16) + ')'; ctx.lineWidth = 3.5; ctx.beginPath();
-    c.pts.forEach(function(p, i){
-      var mx = SX(p.x) + (i? (Math.random()*10-5):0), my = SY(p.y) + (i? (Math.random()*10-5):0);
-      if (i===0) ctx.moveTo(mx,my); else ctx.lineTo(mx,my);
+  part(parent, 'sph', '#8a4b3a', 0, cy - r * 0.3, r * 0.92, r * 0.09, r * 0.05, r * 0.05);
+}
+function shadowDisc(parent, r, y){
+  var m = part(parent, 'circ', matFor('#1d2b12', null, 0.22), 0, y || 0.02, 0, r, r, r, -Math.PI / 2, 0, 0);
+  return m;
+}
+
+/* ---------- 主角雷恩：Q 版女性 3D 模型 ---------- */
+var HERO_VIS3 = {
+  blade:  { hair:'#6b4a2f', armor:'#d9a441', cloth:'#2b3a67', glow:'#ffb020', eye:'#d97706', accent:'#fbbf24' },
+  dagger: { hair:'#23262b', armor:'#2a3138', cloth:'#14181c', glow:'#4ade80', eye:'#22c55e', accent:'#2f9e6e' },
+  fire:   { hair:'#6d3bbd', armor:'#53307a', cloth:'#2e1a47', glow:'#ff8c1a', eye:'#ea580c', accent:'#ff8c1a' },
+  volt:   { hair:'#2b3f7d', armor:'#2b4a8f', cloth:'#1e2c52', glow:'#7dd3fc', eye:'#2563eb', accent:'#fbbf24' },
+  rang:   { hair:'#7c4dff', armor:'#4a4238', cloth:'#2f3b2f', glow:'#c084fc', eye:'#9333ea', accent:'#c084fc' },
+  summon: { hair:'#232f52', armor:'#2b3a67', cloth:'#1d2a4a', glow:'#5eead4', eye:'#0d9488', accent:'#2dd4bf' }
+};
+function buildHero(school){
+  var hv = HERO_VIS3[school] || HERO_VIS3.blade;
+  var g = new THREE.Group();
+  var inner = new THREE.Group(); g.add(inner);
+  heroParts = { inner: inner };
+  // 腳下流派主色光環
+  var ringMat = new THREE.MeshBasicMaterial({ color: hv.glow, transparent: true, opacity: 0.75, side: THREE.DoubleSide });
+  var ring = new THREE.Mesh(geoFor('ring'), ringMat);
+  ring.rotation.x = -Math.PI / 2; ring.position.y = 0.03; ring.scale.setScalar(0.78); g.add(ring);
+  var disc = new THREE.Mesh(geoFor('circ'), new THREE.MeshBasicMaterial({ color: hv.glow, transparent: true, opacity: 0.16, side: THREE.DoubleSide }));
+  disc.rotation.x = -Math.PI / 2; disc.position.y = 0.025; disc.scale.setScalar(0.72); g.add(disc);
+  heroParts.ring = ring; heroParts.disc = disc;
+  shadowDisc(g, 0.42, 0.015);
+  // 後長髮（垂到腰際）
+  var backHair = part(inner, 'box', hv.hair, 0, 0.98, -0.3, 0.62, 0.95, 0.2); outline(backHair, 1.05);
+  if (school === 'fire') part(inner, 'box', hv.accent, 0, 0.56, -0.3, 0.62, 0.18, 0.21);
+  // 小腿＋靴子
+  [-1, 1].forEach(function(sd){
+    part(inner, 'box', '#ffd9b3', sd * 0.13, 0.22, 0, 0.15, 0.2, 0.17);
+    var boot = part(inner, 'box', '#4a3826', sd * 0.13, 0.08, 0.02, 0.18, 0.16, 0.24); outline(boot, 1.05);
+  });
+  // 裙襬＋短軀幹鎧甲
+  var skirt = part(inner, 'cyl', hv.cloth, 0, 0.44, 0, 0.34, 0.26, 0.34); skirt.geometry = new THREE.CylinderGeometry(0.78, 1.25, 1, 14); outline(skirt, 1.04);
+  var torso = part(inner, 'cyl', hv.armor, 0, 0.68, 0, 0.32, 0.3, 0.26); outline(torso, 1.05);
+  part(inner, 'box', hv.accent, 0, 0.56, 0.24, 0.5, 0.07, 0.06);
+  // 手臂
+  var armL = part(inner, 'cyl', hv.armor, -0.42, 0.62, 0, 0.09, 0.3, 0.09, 0, 0, 0.3); outline(armL, 1.06);
+  part(inner, 'sph', '#ffd9b3', -0.5, 0.45, 0.02, 0.075, 0.075, 0.075);
+  var armR = new THREE.Group(); armR.position.set(0.42, 0.76, 0); inner.add(armR);
+  var armRm = part(armR, 'cyl', hv.armor, 0.05, -0.13, 0, 0.09, 0.3, 0.09, 0, 0, -0.35); outline(armRm, 1.06);
+  part(armR, 'sph', '#ffd9b3', 0.12, -0.28, 0.02, 0.075, 0.075, 0.075);
+  heroParts.armR = armR;
+  // 頭（大頭）
+  var head = new THREE.Group(); head.position.set(0, 1.22, 0); inner.add(head); heroParts.head = head;
+  var skull = part(head, 'sph', '#ffd9b3', 0, 0, 0, 0.44, 0.42, 0.42); outline(skull, 1.045);
+  // 頭頂髮蓋＋瀏海
+  var cap = part(head, 'sph', hv.hair, 0, 0.1, -0.05, 0.455, 0.4, 0.44); outline(cap, 1.03);
+  part(head, 'sph', '#ffd9b3', 0, -0.13, 0.13, 0.42, 0.34, 0.36); // 補回臉下半
+  // 兩側垂髮
+  [-1, 1].forEach(function(sd){
+    var lock = part(head, 'box', hv.hair, sd * 0.42, -0.18, 0.02, 0.14, 0.55, 0.18); outline(lock, 1.05);
+    if (school === 'fire') part(head, 'box', hv.accent, sd * 0.42, -0.42, 0.02, 0.145, 0.12, 0.185);
+  });
+  addFace(head, 0.0, 0.44, hv.eye);
+  // 流派髮飾＋發光武器
+  var glowMat = matFor(hv.glow, hv.glow);
+  if (school === 'blade') {
+    var tail = part(head, 'box', hv.hair, 0.18, 0.32, -0.3, 0.16, 0.55, 0.16, 0.5, 0, -0.4); outline(tail, 1.05);
+    part(head, 'cone', hv.accent, 0.1, 0.47, -0.12, 0.12, 0.2, 0.06, 0, 0, 1.9);
+    part(head, 'cone', hv.accent, 0.3, 0.47, -0.12, 0.12, 0.2, 0.06, 0, 0, -1.9);
+    var wg = new THREE.Group(); wg.position.set(0.14, -0.32, 0.05); wg.rotation.z = -0.5; armR.add(wg);
+    part(wg, 'cyl', '#8a6a2f', 0, -0.08, 0, 0.035, 0.14, 0.035);
+    part(wg, 'box', hv.accent, 0, -0.18, 0, 0.26, 0.05, 0.07);
+    var blade = part(wg, 'box', matFor('#ffe9a8', '#ffb020'), 0, -0.52, 0, 0.09, 0.68, 0.025); outline(blade, 1.04);
+    heroParts.weapon = wg;
+  } else if (school === 'dagger') {
+    var hood = part(head, 'sph', hv.armor, 0, 0.14, -0.06, 0.47, 0.42, 0.46); outline(hood, 1.03);
+    part(head, 'sph', '#ffd9b3', 0, -0.12, 0.15, 0.42, 0.33, 0.35);
+    part(head, 'sph', glowMat, 0, 0.34, 0.34, 0.06, 0.06, 0.05);
+    var dg = new THREE.Group(); dg.position.set(0.14, -0.32, 0.05); dg.rotation.z = -0.4; armR.add(dg);
+    var dk = part(dg, 'cone', matFor('#a7f3c8', '#4ade80'), 0, -0.2, 0, 0.07, 0.34, 0.07, Math.PI, 0, 0); outline(dk, 1.05);
+    var dg2 = part(inner, 'cone', matFor('#a7f3c8', '#4ade80'), -0.52, 0.3, 0.05, 0.06, 0.28, 0.06, Math.PI, 0, 0.4);
+    heroParts.weapon = dg;
+  } else if (school === 'fire') {
+    var fl = part(head, 'cone', matFor('#ffa02e', '#ff8c1a'), 0, 0.52, 0, 0.13, 0.3, 0.13); heroParts.flame = fl;
+    var sg = new THREE.Group(); sg.position.set(0.14, -0.3, 0.05); armR.add(sg);
+    part(sg, 'cyl', '#5a3a22', 0, -0.05, 0, 0.035, 0.62, 0.035);
+    var orb = part(sg, 'sph', matFor('#ffa02e', '#ff8c1a'), 0, 0.34, 0, 0.14, 0.14, 0.14); outline(orb, 1.05);
+    part(sg, 'sph', '#fff3c4', -0.04, 0.39, 0.08, 0.05, 0.05, 0.05);
+    heroParts.weapon = sg;
+  } else if (school === 'volt') {
+    var band = part(head, 'torus', hv.accent, 0, 0.16, 0, 0.42, 0.42, 0.42, Math.PI / 2.3, 0, 0); band.scale.set(0.44, 0.44, 0.2);
+    var cg = new THREE.Group(); cg.position.set(0.14, -0.3, 0.05); armR.add(cg);
+    part(cg, 'cyl', '#3a3f4a', 0, -0.05, 0, 0.035, 0.62, 0.035);
+    var cry = part(cg, 'oct', matFor('#9fd8ff', '#38bdf8'), 0, 0.38, 0, 0.13, 0.2, 0.13); outline(cry, 1.05);
+    heroParts.weapon = cg; heroParts.crystal = cry;
+    part(head, 'oct', matFor('#9fd8ff', '#38bdf8'), 0, 0.44, 0.3, 0.07, 0.1, 0.06);
+  } else if (school === 'rang') {
+    [-1, 1].forEach(function(sd){
+      var ear = part(head, 'cone', '#ffd9b3', sd * 0.46, 0.12, 0, 0.09, 0.3, 0.09, 0, 0, sd * -1.15); outline(ear, 1.05);
     });
-    ctx.stroke();
-    ctx.strokeStyle = 'rgba(255,255,255,' + Math.max(0, c.t/0.16)*0.8 + ')'; ctx.lineWidth = 1.4; ctx.stroke();
-  });
-  // 敵人（圓潤可愛化：大頭、腮紅、亮面眼睛、粗描邊；造型對照 Muse 版怪種）
-  function cuteFace(cx, cy, r, eyeCol, socket){
-    // 五官集中對稱：眼睛大小適中、間距固定，高光讓眼睛亮亮的
-    var ed = r*0.33, ey = cy - r*0.06, es = Math.max(2.3, r*0.105);
-    if (socket) {
-      ctx.fillStyle = '#2b2118';
-      ctx.beginPath(); ctx.arc(cx-ed, ey, es*1.55, 0, 7); ctx.arc(cx+ed, ey, es*1.55, 0, 7); ctx.fill();
-    }
-    ctx.fillStyle = eyeCol || '#33241a';
-    ctx.beginPath(); ctx.arc(cx-ed, ey, es, 0, 7); ctx.arc(cx+ed, ey, es, 0, 7); ctx.fill();
-    ctx.fillStyle = 'rgba(255,255,255,.95)';
-    ctx.beginPath(); ctx.arc(cx-ed-es*0.32, ey-es*0.34, es*0.38, 0, 7); ctx.arc(cx+ed-es*0.32, ey-es*0.34, es*0.38, 0, 7); ctx.fill();
-    // 腮紅
-    ctx.fillStyle = 'rgba(255,130,160,.5)';
-    ctx.beginPath(); ctx.ellipse(cx-r*0.54, cy+r*0.2, r*0.17, r*0.1, 0, 0, 7); ctx.ellipse(cx+r*0.54, cy+r*0.2, r*0.17, r*0.1, 0, 0, 7); ctx.fill();
-    // 友善小微笑
-    ctx.strokeStyle = '#33241a'; ctx.lineWidth = Math.max(1.6, r*0.055); ctx.lineCap = 'round';
-    ctx.beginPath(); ctx.arc(cx, cy + r*0.16, r*0.17, 0.2*Math.PI, 0.8*Math.PI); ctx.stroke();
+    var fe = part(head, 'cone', '#9db38a', 0.3, 0.42, -0.05, 0.07, 0.3, 0.07, 0, 0, -0.6); outline(fe, 1.05);
+    var bg = new THREE.Group(); bg.position.set(0.16, -0.3, 0.08); armR.add(bg);
+    var bm = part(bg, 'torus', matFor('#c084fc', '#a855f7'), 0, 0, 0, 0.24, 0.24, 0.24); outline(bm, 1.05);
+    heroParts.weapon = bg;
+  } else {
+    var hat = part(head, 'cyl', hv.armor, 0, 0.38, 0, 0.24, 0.1, 0.24); outline(hat, 1.04);
+    part(head, 'cyl', hv.armor, 0, 0.3, 0, 0.3, 0.045, 0.3);
+    part(head, 'cone', glowMat, 0.12, 0.5, 0.1, 0.06, 0.12, 0.06);
+    var tal = part(head, 'box', '#f5efdd', 0.34, 0.05, 0.3, 0.09, 0.18, 0.02);
+    var wg2 = new THREE.Group(); wg2.position.set(0.14, -0.3, 0.05); armR.add(wg2);
+    part(wg2, 'cyl', '#6b6259', 0, -0.02, 0, 0.035, 0.55, 0.035);
+    var orb2 = part(wg2, 'sph', glowMat, 0, 0.34, 0, 0.11, 0.11, 0.11); outline(orb2, 1.05);
+    part(wg2, 'sph', '#ffffff', -0.03, 0.38, 0.07, 0.035, 0.035, 0.035);
+    heroParts.weapon = wg2;
   }
-  function glossSpot(x, y, rx, ry, rot){
-    ctx.fillStyle = 'rgba(255,255,255,.5)';
-    ctx.beginPath(); ctx.ellipse(x, y, rx, ry, rot || -0.5, 0, 7); ctx.fill();
+  heroLight = new THREE.PointLight(new THREE.Color(hv.glow), 0.85, 7);
+  heroLight.position.set(0, 1.4, 0.8); g.add(heroLight);
+  return g;
+}
+
+/* ---------- 怪物：圓潤可愛 3D 模型 ---------- */
+var LOOK_COL3 = {
+  slime:['#5fe878','#16a34a'], goblin:['#9be84e','#4d8f1f'], skeleton:['#fbf8f1','#a8a29e'],
+  wolf:['#c9b18c','#86745c'], hellhound:['#ff7a5c','#b3311f'], spider:['#a86bff','#6d28d9'],
+  gargoyle:['#bcc9d8','#66707e'], mage:['#c9a0ff','#7c3aed'], ogre:['#ffb02e','#c77414'],
+  knight:['#a5bce0','#46536a'], golem:['#d99a55','#8a6138'], dragon:['#b388ff','#6d28d9'], demon:['#ff6b5e','#9c2424']
+};
+function buildMonster(look){
+  var cols = LOOK_COL3[look] || LOOK_COL3.slime;
+  var col = cols[0], dark = cols[1];
+  var g = new THREE.Group();
+  shadowDisc(g, 0.5, 0.02);
+  var body = new THREE.Group(); g.add(body); g.userData.body = body;
+  var mats = [];
+  function P(geo, c, x, y, z, sx, sy, sz, rx, ry, rz, em){
+    var m = part(body, geo, em ? matFor(c, em) : c, x, y, z, sx, sy, sz, rx, ry, rz);
+    mats.push(m); return m;
   }
-  var LOOK_COL = {
-    slime:['#5fe878','#16a34a'], goblin:['#9be84e','#4d8f1f'], skeleton:['#fbf8f1','#a8a29e'],
-    wolf:['#c9b18c','#86745c'], hellhound:['#ff7a5c','#b3311f'], spider:['#a86bff','#6d28d9'],
-    gargoyle:['#bcc9d8','#66707e'], mage:['#c9a0ff','#7c3aed'], ogre:['#ffb02e','#c77414'],
-    knight:['#a5bce0','#46536a'], golem:['#d99a55','#8a6138'], dragon:['#b388ff','#6d28d9'], demon:['#ff6b5e','#9c2424']
-  };
-  var sorted = G.enemies.slice().sort(function(a,b){ return a.y - b.y; });
-  sorted.forEach(function(e){
-    var x = SX(e.x), y = SY(e.y);
-    if (x < -90 || x > VW+90 || y < -90 || y > VH+90) return;
-    var look = e.look || 'slime';
-    var cols = LOOK_COL[look] || LOOK_COL.slime;
-    var col = e.flash > 0 ? '#ffffff' : cols[0], dark = cols[1];
-    var r = e.r, sq = 1 + Math.sin(G.time*5 + e.x*0.05 + e.y*0.03)*0.05;
-    var lw = e.boss ? 5.5 : 4;
-    ctx.fillStyle = 'rgba(0,0,0,.18)';
-    ctx.beginPath(); ctx.ellipse(x, y + r*0.88, r*0.92, r*0.3, 0, 0, 7); ctx.fill();
-    ctx.lineJoin = 'round';
-    function bodyEllipse(rx, ry, cy, fill){
-      ctx.fillStyle = e.flash > 0 ? '#ffffff' : fill;
-      ctx.strokeStyle = '#26320f'; ctx.lineWidth = lw;
-      ctx.beginPath(); ctx.ellipse(x, cy, rx, ry, 0, 0, 7); ctx.fill(); ctx.stroke();
+  if (look === 'wolf' || look === 'hellhound') {
+    var bd = P('sph', col, 0, 0.42, -0.08, 0.42, 0.36, 0.55); outline(bd, 1.05);
+    var hd = P('sph', col, 0, 0.55, 0.42, 0.34, 0.32, 0.32); outline(hd, 1.05);
+    P('cone', dark, -0.18, 0.88, 0.38, 0.1, 0.24, 0.1, 0, 0, 0.25);
+    P('cone', dark, 0.18, 0.88, 0.38, 0.1, 0.24, 0.1, 0, 0, -0.25);
+    P('sph', '#fff6ea', 0, 0.44, 0.68, 0.17, 0.12, 0.12);
+    P('sph', '#33241a', 0, 0.5, 0.76, 0.055, 0.045, 0.04);
+    P('cone', dark, 0, 0.55, -0.62, 0.08, 0.3, 0.08, -1.1, 0, 0);
+    [-1, 1].forEach(function(sd){ P('cyl', dark, sd * 0.22, 0.14, 0.2, 0.07, 0.28, 0.07); P('cyl', dark, sd * 0.22, 0.14, -0.32, 0.07, 0.28, 0.07); });
+    addFace(body, 0.58, 0.33, look === 'hellhound' ? '#7c1d1d' : '#33241a');
+  } else if (look === 'spider') {
+    for (var li = -1; li <= 1; li += 2) for (var lj = 0; lj < 3; lj++) {
+      P('cyl', dark, li * 0.5, 0.3, (lj - 1) * 0.28, 0.045, 0.55, 0.045, 0, 0, li * 1.0);
     }
-    if (look === 'spider') {
-      ctx.strokeStyle = '#26320f'; ctx.lineWidth = lw - 1;
-      for (var li=-1; li<=1; li+=2) for (var lj=0; lj<3; lj++) {
-        ctx.beginPath(); ctx.moveTo(x + li*r*0.7, y + (lj-1)*r*0.3);
-        ctx.quadraticCurveTo(x + li*r*1.25, y + (lj-1)*r*0.42, x + li*r*1.3, y + r*0.55); ctx.stroke();
-      }
-    }
-    if (look === 'wolf' || look === 'hellhound' || look === 'goblin' || look === 'gargoyle' || look === 'dragon' || look === 'demon') {
-      // 耳朵／角／翅膀（先畫在頭後面）
-      ctx.fillStyle = e.flash > 0 ? '#ffffff' : dark; ctx.strokeStyle = '#26320f'; ctx.lineWidth = lw - 1;
-      if (look === 'goblin') {
-        ctx.beginPath(); ctx.moveTo(x-r*0.8, y-r*0.45); ctx.quadraticCurveTo(x-r*1.5, y-r*0.75, x-r*1.42, y-r*0.1); ctx.quadraticCurveTo(x-r*1.0, y-r*0.18, x-r*0.72, y-r*0.2); ctx.closePath(); ctx.fill(); ctx.stroke();
-        ctx.beginPath(); ctx.moveTo(x+r*0.8, y-r*0.45); ctx.quadraticCurveTo(x+r*1.5, y-r*0.75, x+r*1.42, y-r*0.1); ctx.quadraticCurveTo(x+r*1.0, y-r*0.18, x+r*0.72, y-r*0.2); ctx.closePath(); ctx.fill(); ctx.stroke();
-      } else if (look === 'gargoyle' || look === 'dragon' || look === 'demon') {
-        ctx.beginPath(); ctx.moveTo(x-r*0.75, y-r*0.1); ctx.quadraticCurveTo(x-r*1.45, y-r*0.8, x-r*1.3, y+r*0.35); ctx.quadraticCurveTo(x-r*0.95, y+r*0.1, x-r*0.7, y+r*0.3); ctx.closePath(); ctx.fill(); ctx.stroke();
-        ctx.beginPath(); ctx.moveTo(x+r*0.75, y-r*0.1); ctx.quadraticCurveTo(x+r*1.45, y-r*0.8, x+r*1.3, y+r*0.35); ctx.quadraticCurveTo(x+r*0.95, y+r*0.1, x+r*0.7, y+r*0.3); ctx.closePath(); ctx.fill(); ctx.stroke();
-        ctx.beginPath(); ctx.moveTo(x-r*0.55, y-r*0.72); ctx.quadraticCurveTo(x-r*0.72, y-r*1.15, x-r*0.42, y-r*1.12); ctx.quadraticCurveTo(x-r*0.3, y-r*0.88, x-r*0.28, y-r*0.7); ctx.closePath(); ctx.fill(); ctx.stroke();
-        ctx.beginPath(); ctx.moveTo(x+r*0.55, y-r*0.72); ctx.quadraticCurveTo(x+r*0.72, y-r*1.15, x+r*0.42, y-r*1.12); ctx.quadraticCurveTo(x+r*0.3, y-r*0.88, x+r*0.28, y-r*0.7); ctx.closePath(); ctx.fill(); ctx.stroke();
-      } else {
-        ctx.beginPath(); ctx.moveTo(x-r*0.62, y-r*0.55); ctx.lineTo(x-r*0.5, y-r*1.08); ctx.lineTo(x-r*0.14, y-r*0.78); ctx.closePath(); ctx.fill(); ctx.stroke();
-        ctx.beginPath(); ctx.moveTo(x+r*0.62, y-r*0.55); ctx.lineTo(x+r*0.5, y-r*1.08); ctx.lineTo(x+r*0.14, y-r*0.78); ctx.closePath(); ctx.fill(); ctx.stroke();
-      }
-    }
-    // 身體＋大頭（頭身合一的圓潤造型，頭部佔比大）
-    bodyEllipse(r*sq, r*(2-sq)*0.94, y, col);
-    if (look === 'slime') {
-      glossSpot(x - r*0.34, y - r*0.44, r*0.24, r*0.13);
-      glossSpot(x + r*0.3, y - r*0.58, r*0.1, r*0.055);
-      ctx.fillStyle = e.flash > 0 ? '#ffffff' : '#2bd45f'; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 2.5;
-      ctx.beginPath(); ctx.moveTo(x + r*0.08, y - r*0.92); ctx.quadraticCurveTo(x + r*0.2, y - r*1.22, x + r*0.38, y - r*1.18); ctx.quadraticCurveTo(x + r*0.3, y - r*0.94, x + r*0.2, y - r*0.86); ctx.closePath(); ctx.fill(); ctx.stroke();
+    var bd2 = P('sph', col, 0, 0.45, -0.1, 0.46, 0.4, 0.46); outline(bd2, 1.05);
+    var hd2 = P('sph', col, 0, 0.5, 0.38, 0.3, 0.28, 0.28); outline(hd2, 1.05);
+    P('sph', '#ff5a4e', -0.18, 0.72, 0.5, 0.035, 0.035, 0.03);
+    P('sph', '#ff5a4e', 0.18, 0.72, 0.5, 0.035, 0.035, 0.03);
+    addFace(body, 0.52, 0.29, '#3b1054');
+  } else {
+    // 通用大頭圓身
+    var robe = (look === 'mage' || look === 'knight');
+    if (robe) {
+      var rb = P('cone', dark, 0, 0.34, 0, 0.44, 0.68, 0.44); outline(rb, 1.04);
     } else {
-      glossSpot(x - r*0.32, y - r*0.46, r*0.2, r*0.11);
+      var bd3 = P('sph', col, 0, 0.42, 0, 0.46, 0.44, 0.44); outline(bd3, 1.05);
     }
-    if (look === 'ogre' || look === 'golem') {
-      ctx.fillStyle = 'rgba(255,255,255,.35)';
-      ctx.beginPath(); ctx.ellipse(x, y + r*0.42, r*0.5, r*0.3, 0, 0, 7); ctx.fill();
+    if (look === 'ogre' || look === 'golem') { var belly = P('sph', '#ffffff', 0, 0.32, 0.3, 0.3, 0.26, 0.2); belly.material = matFor('#ffffff', null, 0.35); }
+    var hd3 = P('sph', col, 0, 0.78, 0.06, 0.4, 0.38, 0.38); outline(hd3, 1.05);
+    if (look === 'slime') {
+      P('sph', matFor('#ffffff', null, 0.5), -0.14, 0.95, 0.3, 0.11, 0.06, 0.05, 0, 0, -0.5);
+      P('sph', matFor('#ffffff', null, 0.5), 0.13, 1.02, 0.28, 0.05, 0.03, 0.03, 0, 0, -0.5);
+      var spr = P('cone', '#2bd45f', 0.1, 1.22, 0.05, 0.07, 0.22, 0.07, 0, 0, -0.4); outline(spr, 1.05);
+    } else {
+      P('sph', matFor('#ffffff', null, 0.45), -0.13, 0.95, 0.32, 0.09, 0.05, 0.04, 0, 0, -0.5);
     }
-    if (look === 'golem') {
-      ctx.save(); ctx.shadowColor = '#ff8c2e'; ctx.shadowBlur = 14;
-      ctx.fillStyle = '#ffb02e'; ctx.beginPath(); ctx.arc(x, y + r*0.34, r*0.17, 0, 7); ctx.fill(); ctx.restore();
+    if (look === 'goblin') {
+      P('cone', dark, -0.48, 0.85, 0.05, 0.11, 0.42, 0.11, 0, 0, 1.85);
+      P('cone', dark, 0.48, 0.85, 0.05, 0.11, 0.42, 0.11, 0, 0, -1.85);
+    }
+    if (look === 'gargoyle' || look === 'dragon' || look === 'demon') {
+      [-1, 1].forEach(function(sd){
+        var w = P('box', dark, sd * 0.5, 0.62, -0.22, 0.5, 0.34, 0.05, 0.2, sd * 0.5, sd * -0.35); outline(w, 1.04);
+        P('cone', dark === '#66707e' ? '#e8e2d2' : '#f5eeda', sd * 0.2, 1.2, 0.05, 0.07, 0.24, 0.07, 0, 0, sd * -0.25);
+      });
     }
     if (look === 'mage') {
-      ctx.fillStyle = e.flash > 0 ? '#ffffff' : '#7c3aed'; ctx.strokeStyle = '#26320f'; ctx.lineWidth = lw - 1;
-      ctx.beginPath(); ctx.moveTo(x - r*0.62, y - r*0.62); ctx.quadraticCurveTo(x, y - r*1.5, x + r*0.34, y - r*1.28); ctx.quadraticCurveTo(x + r*0.52, y - r*0.9, x + r*0.62, y - r*0.62); ctx.closePath(); ctx.fill(); ctx.stroke();
-      ctx.beginPath(); ctx.ellipse(x, y - r*0.6, r*0.68, r*0.13, 0, 0, 7); ctx.fill(); ctx.stroke();
+      var hat = P('cone', '#7c3aed', 0, 1.32, 0.05, 0.3, 0.55, 0.3, 0, 0, 0.18); outline(hat, 1.04);
+      P('cyl', '#7c3aed', 0, 1.08, 0.05, 0.42, 0.06, 0.42);
     }
     if (look === 'knight') {
-      ctx.fillStyle = e.flash > 0 ? '#ffffff' : '#8fa3bd'; ctx.strokeStyle = '#26320f'; ctx.lineWidth = lw - 1;
-      ctx.beginPath(); ctx.arc(x, y - r*0.18, r*0.94, Math.PI*1.05, Math.PI*1.95); ctx.quadraticCurveTo(x + r*0.4, y - r*1.28, x, y - r*1.05); ctx.quadraticCurveTo(x - r*0.4, y - r*1.28, x - r*0.9, y - r*0.5); ctx.closePath(); ctx.fill(); ctx.stroke();
-      ctx.fillStyle = '#a86bff'; ctx.beginPath(); ctx.ellipse(x, y - r*1.12, r*0.13, r*0.24, 0.3, 0, 7); ctx.fill();
+      var helm = P('sph', '#8fa3bd', 0, 0.86, 0.03, 0.42, 0.36, 0.4); outline(helm, 1.04);
+      P('cone', '#a86bff', 0, 1.24, 0, 0.08, 0.28, 0.08, 0, 0, 0.3);
+      P('sph', col, 0, 0.68, 0.1, 0.36, 0.3, 0.34);
+    }
+    if (look === 'golem') {
+      var core = P('sph', '#ffb02e', 0, 0.42, 0.38, 0.13, 0.13, 0.08, 0, 0, 0, '#ff8c2e'); outline(core, 1.05);
+      [-1, 1].forEach(function(sd){ var a = P('box', dark, sd * 0.55, 0.4, 0, 0.2, 0.5, 0.24); outline(a, 1.04); });
     }
     if (look === 'skeleton') {
-      ctx.strokeStyle = 'rgba(38,50,15,.5)'; ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.moveTo(x - r*0.14, y + r*0.42); ctx.lineTo(x - r*0.14, y + r*0.58); ctx.moveTo(x + r*0.14, y + r*0.42); ctx.lineTo(x + r*0.14, y + r*0.58); ctx.stroke();
-    }
-    if (look === 'wolf' || look === 'hellhound') {
-      ctx.fillStyle = e.flash > 0 ? '#ffffff' : '#fff6ea'; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 2.2;
-      ctx.beginPath(); ctx.ellipse(x, y + r*0.3, r*0.34, r*0.22, 0, 0, 7); ctx.fill(); ctx.stroke();
-      ctx.fillStyle = '#33241a'; ctx.beginPath(); ctx.ellipse(x, y + r*0.2, r*0.11, r*0.08, 0, 0, 7); ctx.fill();
-    }
-    if (look === 'spider') {
-      cuteFace(x, y - r*0.08, r*0.82, '#3b1054', false);
-      ctx.fillStyle = '#ff5a4e';
-      ctx.beginPath(); ctx.arc(x - r*0.52, y - r*0.34, r*0.07, 0, 7); ctx.arc(x + r*0.52, y - r*0.34, r*0.07, 0, 7); ctx.fill();
-    } else if (look === 'skeleton') {
-      cuteFace(x, y, r, '#33241a', true);
-    } else if (look === 'hellhound') {
-      cuteFace(x, y - r*0.12, r, '#7c1d1d', false);
-    } else if (look === 'goblin') {
-      cuteFace(x, y, r, '#7f1d1d', false);
+      addFace(body, 0.78, 0.39, '#33241a');
+      P('box', '#33241a', 0, 0.52, 0.42, 0.16, 0.03, 0.02);
     } else if (look === 'mage') {
-      cuteFace(x, y + r*0.04, r, '#5b21b6', false);
+      addFace(body, 0.74, 0.39, '#5b21b6');
     } else if (look === 'golem' || look === 'dragon' || look === 'demon') {
-      cuteFace(x, y - r*0.08, r, look === 'golem' ? '#8a3c00' : '#5b21b6', false);
+      addFace(body, 0.74, 0.39, look === 'golem' ? '#8a3c00' : '#5b21b6');
     } else {
-      cuteFace(x, y, r, '#33241a', false);
+      addFace(body, 0.78, 0.39, look === 'goblin' ? '#7f1d1d' : '#33241a');
     }
-    if (e.elite || e.boss) { ctx.font = (e.boss?30:20) + 'px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('👑', x, y - r - 10); }
-    if ((e.elite || e.boss) && e.hp < e.maxHp) {
-      ctx.fillStyle = '#26320f'; ctx.fillRect(x-34, y-e.r-18, 68, 8);
-      ctx.fillStyle = '#ef4444'; ctx.fillRect(x-32, y-e.r-16, 64 * Math.max(0, e.hp/e.maxHp), 4);
+  }
+  g.userData.mats = mats;
+  return g;
+}
+
+/* ---------- 喚靈夥伴：圓潤小石像 ---------- */
+function buildSpiritMesh(evo){
+  var g = new THREE.Group();
+  shadowDisc(g, 0.34, 0.02);
+  var body = new THREE.Group(); g.add(body);
+  var bd = part(body, 'sph', '#9a9186', 0, 0.3, 0, 0.3, 0.26, 0.3); outline(bd, 1.05);
+  var hd = part(body, 'sph', '#aba093', 0, 0.58, 0, 0.24, 0.22, 0.24); outline(hd, 1.05);
+  part(body, 'sph', matFor('#ffffff', null, 0.5), -0.08, 0.68, 0.18, 0.05, 0.03, 0.03, 0, 0, -0.5);
+  [-1, 1].forEach(function(sd){ part(body, 'cone', '#78716c', sd * 0.14, 0.82, 0, 0.05, 0.14, 0.05, 0, 0, sd * -0.3); });
+  var fl = part(body, 'cone', matFor('#5eead4', '#2dd4bf'), 0, 0.92, 0, 0.08, 0.22, 0.08); g.userData.flame = fl;
+  [-1, 1].forEach(function(sd){
+    part(body, 'sph', '#0f766e', sd * 0.09, 0.6, 0.21, 0.035, 0.045, 0.03);
+    part(body, 'sph', '#ffffff', sd * 0.09 - 0.012, 0.63, 0.235, 0.014, 0.014, 0.012);
+    part(body, 'sph', matFor('#ff82a0', null, 0.55), sd * 0.15, 0.52, 0.18, 0.045, 0.028, 0.02);
+  });
+  part(body, 'sph', matFor('#5eead4', '#2dd4bf'), 0, 0.3, 0.27, 0.055, 0.055, 0.04);
+  if (evo) g.scale.setScalar(1.2);
+  return g;
+}
+
+/* ---------- 場景初始化 ---------- */
+function init3D(){
+  if (renderer3 || typeof THREE === 'undefined') return;
+  WHITE_MAT = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  OUTLINE_MAT = new THREE.MeshBasicMaterial({ color: 0x26320f, side: THREE.BackSide });
+  renderer3 = new THREE.WebGLRenderer({ canvas: cv, antialias: true });
+  renderer3.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer3.setSize(VW, VH, false);
+  scene3 = new THREE.Scene();
+  scene3.background = new THREE.Color(0x8fd3ff);
+  scene3.fog = new THREE.Fog(0x8fd3ff, 34, 78);
+  camera3 = new THREE.PerspectiveCamera(46, VW / VH, 0.1, 220);
+  camera3.position.set(0, 16.5, 15.5); // 俯瞰約 45 度斜角
+  camera3.lookAt(0, 0.6, 0);
+  scene3.add(new THREE.HemisphereLight(0xd8f3ff, 0x4e7a3a, 0.95));
+  var sun = new THREE.DirectionalLight(0xffffff, 0.8);
+  sun.position.set(7, 14, 5); scene3.add(sun);
+  scene3.add(new THREE.AmbientLight(0xffffff, 0.25));
+  // 草地（棋盤格紋理，無限捲動）
+  var cnv = document.createElement('canvas'); cnv.width = cnv.height = 128;
+  var c2 = cnv.getContext('2d');
+  c2.fillStyle = '#79c95f'; c2.fillRect(0, 0, 128, 128);
+  c2.fillStyle = '#83d168'; c2.fillRect(0, 0, 64, 64); c2.fillRect(64, 64, 64, 64);
+  groundTex = new THREE.CanvasTexture(cnv);
+  groundTex.wrapS = groundTex.wrapT = THREE.RepeatWrapping;
+  groundTex.repeat.set(36, 36);
+  var ground = new THREE.Mesh(new THREE.PlaneGeometry(150, 150), new THREE.MeshLambertMaterial({ map: groundTex }));
+  ground.rotation.x = -Math.PI / 2; ground.position.y = -0.02; scene3.add(ground); groundMesh3 = ground;
+  // 場景裝飾（樹／石／花，跟著玩家捲動重定位）
+  var decorGroup = new THREE.Group(); scene3.add(decorGroup);
+  for (var i = 0; i < 46; i++) {
+    var item = new THREE.Group();
+    var kind = i % 3;
+    if (kind === 0) { // 低多邊形樹
+      part(item, 'cyl', '#7a5230', 0, 0.3, 0, 0.09, 0.6, 0.09);
+      var lv1 = part(item, 'cone', '#3f9c34', 0, 1.0, 0, 0.55, 1.1, 0.55); outline(lv1, 1.04);
+      var lv2 = part(item, 'cone', '#4cb944', 0, 1.55, 0, 0.4, 0.85, 0.4); outline(lv2, 1.04);
+    } else if (kind === 1) { // 石頭
+      var rk = part(item, 'dodec', '#9aa5a0', 0, 0.22, 0, 0.42, 0.3, 0.38); outline(rk, 1.04);
+    } else { // 花叢
+      part(item, 'cyl', '#4e9e3d', 0, 0.14, 0, 0.03, 0.28, 0.03);
+      part(item, 'sph', i % 2 ? '#ffd93d' : '#ff9ecb', 0, 0.32, 0, 0.09, 0.09, 0.09);
+      part(item, 'sph', i % 2 ? '#ff9ecb' : '#ffd93d', 0.16, 0.24, 0.08, 0.07, 0.07, 0.07);
     }
+    item.userData.ox = (i % 8) - 3.5; item.userData.oz = Math.floor(i / 8) - 2.5;
+    decorGroup.add(item); decorItems.push(item);
+  }
+  for (var s2 = 0; s2 < 7; s2++) {
+    var sand = new THREE.Mesh(geoFor('circ'), matFor('#ecd28a'));
+    sand.rotation.x = -Math.PI / 2; sand.position.y = 0.005;
+    sand.scale.setScalar(2.6 + (s2 % 3));
+    sand.userData.ox = (s2 % 4) - 1.5; sand.userData.oz = Math.floor(s2 / 4) - 0.5;
+    scene3.add(sand); sandItems.push(sand);
+  }
+  _v3 = new THREE.Vector3();
+  var fxc = $('fx'); if (fxc) fxctx = fxc.getContext('2d');
+}
+function w2s(x, y, z){
+  _v3.set((x - G.px) * WS, z || 0, (y - G.py) * WS).project(camera3);
+  return { x: (_v3.x * 0.5 + 0.5) * VW, y: (-_v3.y * 0.5 + 0.5) * VH, behind: _v3.z > 1 };
+}
+function syncPool(pool, list, builder, updater){
+  var seen = new Set();
+  for (var i = 0; i < list.length; i++) {
+    var it = list[i]; seen.add(it);
+    var grp = pool.get(it);
+    if (!grp) { grp = builder(it); pool.set(it, grp); scene3.add(grp); }
+    updater(grp, it);
+  }
+  pool.forEach(function(grp, key){ if (!seen.has(key)) { scene3.remove(grp); pool.delete(key); } });
+}
+
+function draw(){
+  if (!G) return;
+  init3D();
+  if (!renderer3) { // Three.js 未載入時的保底提示（不畫 2D 假模型）
+    var fxc0 = $('fx'); if (fxc0) { var c0 = fxc0.getContext('2d'); c0.clearRect(0, 0, VW, VH); c0.fillStyle = '#26320f'; c0.font = '900 18px sans-serif'; c0.textAlign = 'center'; c0.fillText('3D 引擎載入中…', VW / 2, VH / 2); }
+    return;
+  }
+  var shx = G.shake ? (Math.random() * G.shake - G.shake / 2) : 0;
+  var shy = G.shake ? (Math.random() * G.shake - G.shake / 2) : 0;
+  // 鏡頭：跟隨主角（主角固定在畫面中心，世界反向捲動），斜角約 45 度＋震動
+  camera3.position.set(shx * WS * 0.6, 16.5, 15.5 + shy * WS * 0.6);
+  camera3.lookAt(shx * WS * 0.6, 0.6, shy * WS * 0.6);
+  // 草地捲動（整個地面反向位移，圖案在世界座標固定）
+  if (groundMesh3) { var cell = 150 / 36; groundMesh3.position.x = -(((G.px * WS) % cell + cell) % cell); groundMesh3.position.z = -(((G.py * WS) % cell + cell) % cell); }
+  // 裝飾重定位（9 單位網格，雜湊決定位置固定不閃爍）
+  var cellD = 9, baseCx = Math.round(G.px * WS / cellD), baseCz = Math.round(G.py * WS / cellD);
+  decorItems.forEach(function(item, i){
+    var cx = baseCx + item.userData.ox, cz = baseCz + item.userData.oz;
+    var h = Math.abs(Math.sin(cx * 12.9898 + cz * 78.233) * 43758.5453) % 1;
+    item.visible = h > 0.25;
+    item.position.set(cx * cellD + (h * 5) - G.px * WS, 0, cz * cellD + ((h * 97) % 1) * 5 - G.py * WS);
+  });
+  sandItems.forEach(function(sand, i){
+    var cellS = 26, cx = Math.round(G.px * WS / cellS) + sand.userData.ox, cz = Math.round(G.py * WS / cellS) + sand.userData.oz;
+    sand.position.x = cx * cellS + (i * 7) - G.px * WS;
+    sand.position.z = cz * cellS + (i * 11) - G.py * WS;
+  });
+  // 主角
+  if (!heroGroup || heroSchoolBuilt !== G.school) {
+    if (heroGroup) scene3.remove(heroGroup);
+    heroGroup = buildHero(G.school); heroSchoolBuilt = G.school; scene3.add(heroGroup);
+  }
+  var bob = Math.sin(G.time * 8) * 0.045;
+  heroParts.inner.position.y = Math.abs(bob);
+  heroParts.inner.rotation.y = G.face * 0.38;
+  heroParts.inner.rotation.z = Math.sin(G.time * 8) * 0.03;
+  if (heroParts.armR) heroParts.armR.rotation.z = Math.sin(G.time * 3) * 0.1;
+  if (heroParts.flame) heroParts.flame.scale.set(1, 1 + Math.sin(G.time * 11) * 0.18, 1);
+  if (heroParts.crystal) heroParts.crystal.rotation.y += 0.06;
+  if (heroParts.weapon && G.school === 'rang') heroParts.weapon.rotation.x += 0.35;
+  var pulse = 0.5 + Math.sin(G.time * 3.2) * 0.5;
+  heroParts.ring.scale.setScalar(0.78 + pulse * 0.1);
+  heroParts.ring.material.opacity = 0.45 + pulse * 0.35;
+  heroParts.disc.material.opacity = 0.1 + pulse * 0.1;
+  // 敵人
+  syncPool(enemyPool, G.enemies, function(e){ return buildMonster(e.look || 'slime'); }, function(grp, e){
+    grp.position.set((e.x - G.px) * WS, 0, (e.y - G.py) * WS);
+    var sc = e.r / 19; grp.scale.setScalar(sc);
+    grp.rotation.y = Math.atan2(G.px - e.x, G.py - e.y);
+    var sq = 1 + Math.sin(G.time * 5 + e.x * 0.05 + e.y * 0.03) * 0.05;
+    if (grp.userData.body) grp.userData.body.scale.set(1, sq, 1);
+    var wantFlash = e.flash > 0;
+    if (grp.userData.flashState !== wantFlash) {
+      grp.userData.flashState = wantFlash;
+      (grp.userData.mats || []).forEach(function(m){ if (!m.userData.om) m.userData.om = m.material; m.material = wantFlash ? WHITE_MAT : m.userData.om; });
+    }
+  });
+  enemyPool.forEach(function(grp){ (grp.userData.mats || []).forEach(function(m){ if (!m.userData.om) m.userData.om = m.material; }); });
+  // 寶石
+  syncPool(gemPool, G.gems, function(gm){
+    var grp = new THREE.Group();
+    if (gm.coin) { var c = part(grp, 'cyl', matFor('#ffc21f', '#b8860b'), 0, 0.3, 0, 0.16, 0.05, 0.16, Math.PI / 2, 0, 0); outline(c, 1.06); }
+    else { var j = part(grp, 'oct', gm.v >= 10 ? '#e879f9' : gm.v >= 3 ? '#4cc9f0' : '#67e8f9', 0, 0.3, 0, 0.14, 0.2, 0.14); outline(j, 1.05); }
+    return grp;
+  }, function(grp, gm){
+    grp.position.set((gm.x - G.px) * WS, Math.sin(G.time * 4 + gm.bob) * 0.05, (gm.y - G.py) * WS);
+    grp.rotation.y += 0.05;
   });
   // 投射物
-  G.projs.forEach(function(pr){
-    var x = SX(pr.x), y = SY(pr.y);
-    ctx.save(); ctx.translate(x, y);
-    if (pr.type === 'sword') {
-      ctx.rotate(pr.ang);
-      ctx.fillStyle = 'rgba(255,215,106,.92)'; ctx.strokeStyle = '#b45309'; ctx.lineWidth = 3;
-      ctx.beginPath(); ctx.moveTo(-pr.r, -pr.r*0.5); ctx.quadraticCurveTo(pr.r*1.2, 0, -pr.r, pr.r*0.5); ctx.quadraticCurveTo(pr.r*0.4, 0, -pr.r, -pr.r*0.5); ctx.fill(); ctx.stroke();
-    } else if (pr.type === 'dagger') {
-      ctx.rotate(pr.ang);
-      ctx.fillStyle = '#a7f3c8'; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.moveTo(11,0); ctx.lineTo(-7,-4.5); ctx.lineTo(-4,0); ctx.lineTo(-7,4.5); ctx.closePath(); ctx.fill(); ctx.stroke();
-    } else if (pr.type === 'fire') {
-      var gr = ctx.createRadialGradient(0,0,1,0,0,pr.r+6);
-      gr.addColorStop(0,'#fff7cc'); gr.addColorStop(0.45,'#fb923c'); gr.addColorStop(1,'rgba(239,68,68,0)');
-      ctx.fillStyle = gr; ctx.beginPath(); ctx.arc(0,0,pr.r+6,0,7); ctx.fill();
-    } else if (pr.type === 'boom') {
-      ctx.rotate(pr.spin);
-      ctx.fillStyle = '#c084fc'; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 3;
-      ctx.beginPath(); ctx.moveTo(0,-pr.r); ctx.quadraticCurveTo(pr.r*0.4,0,0,pr.r); ctx.quadraticCurveTo(-pr.r*1.1,0,0,-pr.r); ctx.fill(); ctx.stroke();
-    }
-    ctx.restore();
+  syncPool(projPool, G.projs, function(pr){
+    var grp = new THREE.Group();
+    if (pr.type === 'sword') { var s = part(grp, 'box', matFor('#ffd76a', '#ffb020'), 0, 0, 0, 1.15, 0.07, 0.42); outline(s, 1.04); }
+    else if (pr.type === 'dagger') { var d = part(grp, 'cone', matFor('#a7f3c8', '#4ade80'), 0, 0, 0, 0.1, 0.34, 0.1, Math.PI / 2, 0, 0); outline(d, 1.05); }
+    else if (pr.type === 'fire') { var f = part(grp, 'sph', matFor('#fb923c', '#f97316'), 0, 0, 0, 0.24, 0.24, 0.24); part(grp, 'sph', '#fff7cc', -0.06, 0.07, 0.14, 0.09, 0.09, 0.09); }
+    else { var b = part(grp, 'torus', matFor('#c084fc', '#a855f7'), 0, 0, 0, 0.2, 0.2, 0.2); outline(b, 1.05); }
+    return grp;
+  }, function(grp, pr){
+    grp.position.set((pr.x - G.px) * WS, 0.55, (pr.y - G.py) * WS);
+    if (pr.type === 'boom') { grp.rotation.y = -pr.ang; grp.children[0].rotation.z = pr.spin || 0; }
+    else if (pr.type === 'fire') { var f2 = 1 + Math.sin(G.time * 18) * 0.15; grp.scale.setScalar(f2); }
+    else grp.rotation.y = -pr.ang;
   });
-  // 喚靈夥伴：圓潤小石像（青色靈焰、腮紅、亮眼睛）
+  // 喚靈夥伴
   var sw = G.weapons['spirit'];
+  var wantSpirits = sw ? (sw.evo ? 4 : 1 + Math.floor(sw.lv / 2)) : 0;
+  while (spiritPool.length < wantSpirits) { var sgm = buildSpiritMesh(sw && sw.evo); spiritPool.push(sgm); scene3.add(sgm); }
+  while (spiritPool.length > wantSpirits) { var rm = spiritPool.pop(); scene3.remove(rm); }
   if (sw) {
-    var n = sw.evo ? 4 : 1 + Math.floor(sw.lv/2), R = 74 + sw.lv*3;
-    for (var i=0;i<n;i++){
-      var a = G.spiritAngle + i*(Math.PI*2/n);
-      var sx = SX(G.px + Math.cos(a)*R), sy = SY(G.py + Math.sin(a)*R*0.82);
-      var pr = sw.evo ? 15 : 12.5, flick = 1 + Math.sin(G.time*9 + i*1.7)*0.15;
-      ctx.fillStyle = 'rgba(0,0,0,.18)';
-      ctx.beginPath(); ctx.ellipse(sx, sy + pr*0.95, pr*0.95, pr*0.3, 0, 0, 7); ctx.fill();
-      // 身體（圓石身）＋頭
-      ctx.fillStyle = '#9a9186'; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 3.2;
-      ctx.beginPath(); ctx.ellipse(sx, sy + pr*0.25, pr, pr*0.82, 0, 0, 7); ctx.fill(); ctx.stroke();
-      ctx.fillStyle = '#aba093';
-      ctx.beginPath(); ctx.arc(sx, sy - pr*0.42, pr*0.78, 0, 7); ctx.fill(); ctx.stroke();
-      glossSpot(sx - pr*0.3, sy - pr*0.72, pr*0.2, pr*0.1);
-      // 小角
-      ctx.fillStyle = '#78716c';
-      ctx.beginPath(); ctx.moveTo(sx - pr*0.52, sy - pr*0.95); ctx.lineTo(sx - pr*0.38, sy - pr*1.3); ctx.lineTo(sx - pr*0.18, sy - pr*1.0); ctx.closePath(); ctx.fill(); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(sx + pr*0.52, sy - pr*0.95); ctx.lineTo(sx + pr*0.38, sy - pr*1.3); ctx.lineTo(sx + pr*0.18, sy - pr*1.0); ctx.closePath(); ctx.fill(); ctx.stroke();
-      // 青色靈焰（頭頂，輕輕搖曳）
-      ctx.save(); ctx.shadowColor = '#2dd4bf'; ctx.shadowBlur = 12;
-      ctx.fillStyle = '#5eead4';
-      ctx.beginPath(); ctx.moveTo(sx, sy - pr*1.28 - 7*flick);
-      ctx.quadraticCurveTo(sx + pr*0.34, sy - pr*1.05, sx + pr*0.16, sy - pr*0.86);
-      ctx.quadraticCurveTo(sx, sy - pr*0.76, sx - pr*0.16, sy - pr*0.86);
-      ctx.quadraticCurveTo(sx - pr*0.34, sy - pr*1.05, sx, sy - pr*1.28 - 7*flick);
-      ctx.fill(); ctx.restore();
-      // 眼睛（青色亮眼＋高光）＋腮紅＋胸口靈石
-      ctx.fillStyle = '#0f766e';
-      ctx.beginPath(); ctx.arc(sx - pr*0.27, sy - pr*0.4, pr*0.13, 0, 7); ctx.arc(sx + pr*0.27, sy - pr*0.4, pr*0.13, 0, 7); ctx.fill();
-      ctx.fillStyle = '#ffffff';
-      ctx.beginPath(); ctx.arc(sx - pr*0.31, sy - pr*0.46, pr*0.05, 0, 7); ctx.arc(sx + pr*0.23, sy - pr*0.46, pr*0.05, 0, 7); ctx.fill();
-      ctx.fillStyle = 'rgba(255,130,160,.5)';
-      ctx.beginPath(); ctx.ellipse(sx - pr*0.5, sy - pr*0.18, pr*0.16, pr*0.09, 0, 0, 7); ctx.ellipse(sx + pr*0.5, sy - pr*0.18, pr*0.16, pr*0.09, 0, 0, 7); ctx.fill();
-      ctx.save(); ctx.shadowColor = '#2dd4bf'; ctx.shadowBlur = 9;
-      ctx.fillStyle = '#5eead4'; ctx.beginPath(); ctx.arc(sx, sy + pr*0.3, pr*0.17, 0, 7); ctx.fill(); ctx.restore();
+    var R = 74 + sw.lv * 3;
+    for (var si = 0; si < spiritPool.length; si++) {
+      var sa = G.spiritAngle + si * (Math.PI * 2 / spiritPool.length);
+      var sgrp = spiritPool[si];
+      sgrp.position.set(Math.cos(sa) * R * WS, Math.abs(Math.sin(G.time * 6 + si)) * 0.06, Math.sin(sa) * R * 0.82 * WS);
+      sgrp.rotation.y = Math.atan2(-Math.cos(sa), -Math.sin(sa));
+      if (sgrp.userData.flame) sgrp.userData.flame.scale.set(1, 1 + Math.sin(G.time * 9 + si * 1.7) * 0.2, 1);
     }
   }
-  // 粒子
-  G.parts.forEach(function(p){
-    ctx.globalAlpha = Math.max(0, p.t/p.max);
-    ctx.fillStyle = p.color;
-    ctx.beginPath(); ctx.arc(SX(p.x), SY(p.y), p.r, 0, 7); ctx.fill();
-  });
-  ctx.globalAlpha = 1;
-  // 主角雷恩：Q 版女性（大頭短身但比例協調、五官集中對稱、眼睛大小適中，依流派換髮色／髮飾／發光武器）
-  var HERO_VIS = {
-    blade:  { hair:'#6b4a2f', armor:'#d9a441', cloth:'#2b3a67', glow:'#ffb020', eye:'#d97706', accent:'#fbbf24' },
-    dagger: { hair:'#23262b', armor:'#2a3138', cloth:'#14181c', glow:'#4ade80', eye:'#22c55e', accent:'#2f9e6e' },
-    fire:   { hair:'#6d3bbd', armor:'#53307a', cloth:'#2e1a47', glow:'#ff8c1a', eye:'#ea580c', accent:'#ff8c1a' },
-    volt:   { hair:'#2b3f7d', armor:'#2b4a8f', cloth:'#1e2c52', glow:'#7dd3fc', eye:'#2563eb', accent:'#fbbf24' },
-    rang:   { hair:'#7c4dff', armor:'#4a4238', cloth:'#2f3b2f', glow:'#c084fc', eye:'#9333ea', accent:'#c084fc' },
-    summon: { hair:'#232f52', armor:'#2b3a67', cloth:'#1d2a4a', glow:'#5eead4', eye:'#0d9488', accent:'#2dd4bf' }
-  };
-  var hv = HERO_VIS[G.school] || HERO_VIS.blade;
-  var px = SX(G.px), py = SY(G.py);
-  var bob = Math.sin(G.time*8)*1.4;
-  // 腳下流派主色光環（呼吸脈動）
-  var ringPulse = 0.5 + Math.sin(G.time*3.2)*0.5;
-  ctx.save();
-  ctx.strokeStyle = hv.glow; ctx.globalAlpha = 0.45 + ringPulse*0.35; ctx.lineWidth = 3;
-  ctx.beginPath(); ctx.ellipse(px, py + 25, 25 + ringPulse*4, 8 + ringPulse*1.6, 0, 0, 7); ctx.stroke();
-  ctx.globalAlpha = 0.16 + ringPulse*0.12;
-  ctx.fillStyle = hv.glow;
-  ctx.beginPath(); ctx.ellipse(px, py + 25, 25 + ringPulse*4, 8 + ringPulse*1.6, 0, 0, 7); ctx.fill();
-  ctx.restore();
-  ctx.fillStyle = 'rgba(0,0,0,.2)';
-  ctx.beginPath(); ctx.ellipse(px, py+24, 19, 6, 0, 0, 7); ctx.fill();
-  ctx.save(); ctx.translate(px, py + bob); ctx.scale(G.face, 1);
-  ctx.lineJoin = 'round';
-  // 後長髮（垂到腰際，畫在身體後面）
-  ctx.fillStyle = hv.hair; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 3;
-  ctx.beginPath(); ctx.roundRect(-14, -26, 28, 38, 12); ctx.fill(); ctx.stroke();
-  if (G.school === 'fire') { // 髮尾橘色漸層
-    ctx.fillStyle = hv.accent;
-    ctx.beginPath(); ctx.roundRect(-14, 2, 28, 10, 5); ctx.fill();
+  renderer3.render(scene3, camera3);
+  /* ----- 2D 覆蓋層：只畫特效（閃電／粒子／傷害數字／王冠與菁英血條），角色本體全是 3D ----- */
+  if (fxctx) {
+    var c = fxctx; c.clearRect(0, 0, VW, VH);
+    G.chains.forEach(function(ch){
+      c.strokeStyle = 'rgba(255,235,120,' + Math.max(0, ch.t / 0.16) + ')'; c.lineWidth = 3.5; c.beginPath();
+      ch.pts.forEach(function(p, i){
+        var s = w2s(p.x, p.y, 0.9);
+        var mx = s.x + (i ? (Math.random() * 10 - 5) : 0), my = s.y + (i ? (Math.random() * 10 - 5) : 0);
+        if (i === 0) c.moveTo(mx, my); else c.lineTo(mx, my);
+      });
+      c.stroke();
+      c.strokeStyle = 'rgba(255,255,255,' + Math.max(0, ch.t / 0.16) * 0.8 + ')'; c.lineWidth = 1.4; c.stroke();
+    });
+    G.parts.forEach(function(p){
+      var s = w2s(p.x, p.y, 0.5);
+      c.globalAlpha = Math.max(0, p.t / p.max);
+      c.fillStyle = p.color;
+      c.beginPath(); c.arc(s.x, s.y, p.r, 0, 7); c.fill();
+    });
+    c.globalAlpha = 1;
+    G.enemies.forEach(function(e){
+      if (!e.elite && !e.boss) return;
+      var s = w2s(e.x, e.y, (e.r / 19) * 1.55);
+      if (s.behind || s.x < -60 || s.x > VW + 60 || s.y < -60 || s.y > VH + 60) return;
+      c.font = (e.boss ? 30 : 20) + 'px sans-serif'; c.textAlign = 'center';
+      c.fillText('👑', s.x, s.y);
+      if (e.hp < e.maxHp) {
+        c.fillStyle = '#26320f'; c.fillRect(s.x - 34, s.y + 4, 68, 8);
+        c.fillStyle = '#ef4444'; c.fillRect(s.x - 32, s.y + 6, 64 * Math.max(0, e.hp / e.maxHp), 4);
+      }
+    });
+    c.textAlign = 'center';
+    G.dmgNums.forEach(function(n){
+      var s = w2s(n.x, n.y, 1.1);
+      c.font = '900 ' + (n.crit ? 19 : 14) + 'px sans-serif';
+      c.globalAlpha = Math.min(1, n.t / 0.3);
+      c.lineWidth = 3.5; c.strokeStyle = '#26320f';
+      c.strokeText(n.v, s.x, s.y);
+      c.fillStyle = n.crit ? '#fbbf24' : '#ffffff';
+      c.fillText(n.v, s.x, s.y);
+    });
+    c.globalAlpha = 1;
   }
-  // 小腿＋靴子（短但比例協調）
-  ctx.fillStyle = '#4a3826'; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 2.6;
-  ctx.beginPath(); ctx.roundRect(-10.5, 17, 8, 8, 3); ctx.roundRect(2.5, 17, 8, 8, 3); ctx.fill(); ctx.stroke();
-  ctx.fillStyle = '#ffd9b3';
-  ctx.beginPath(); ctx.roundRect(-10, 11, 7, 8, 3); ctx.roundRect(3, 11, 7, 8, 3); ctx.fill();
-  // 裙襬＋短軀幹（鎧甲）
-  ctx.fillStyle = hv.cloth; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 3;
-  ctx.beginPath(); ctx.moveTo(-8, 2); ctx.lineTo(8, 2); ctx.lineTo(13, 14); ctx.quadraticCurveTo(0, 18, -13, 14); ctx.closePath(); ctx.fill(); ctx.stroke();
-  ctx.fillStyle = hv.armor;
-  ctx.beginPath(); ctx.roundRect(-10.5, -4, 21, 12, 6); ctx.fill(); ctx.stroke();
-  ctx.fillStyle = hv.accent;
-  ctx.beginPath(); ctx.roundRect(-10.5, 4.5, 21, 3.4, 1.7); ctx.fill();
-  // 左手臂（自然垂放的小手臂）
-  ctx.fillStyle = hv.armor; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 2.6;
-  ctx.save(); ctx.translate(-12, 0); ctx.rotate(0.35 + Math.sin(G.time*8)*0.05);
-  ctx.beginPath(); ctx.roundRect(-3.4, 0, 6.8, 12, 3.4); ctx.fill(); ctx.stroke();
-  ctx.fillStyle = '#ffd9b3'; ctx.beginPath(); ctx.arc(0, 13.5, 3.6, 0, 7); ctx.fill(); ctx.stroke();
-  ctx.restore();
-  if (G.school === 'dagger') { // 左手綠光小匕
-    ctx.save(); ctx.translate(-16.5, 13); ctx.rotate(2.6);
-    ctx.shadowColor = hv.glow; ctx.shadowBlur = 9;
-    ctx.fillStyle = '#a7f3c8'; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.moveTo(0, -9); ctx.lineTo(3, 2); ctx.lineTo(-3, 2); ctx.closePath(); ctx.fill(); ctx.stroke();
-    ctx.restore();
-  }
-  // 右手臂＋流派發光武器
-  ctx.save(); ctx.translate(12.5, 0); ctx.rotate(-0.5 + Math.sin(G.time*3)*0.07);
-  ctx.fillStyle = hv.armor; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 2.6;
-  ctx.beginPath(); ctx.roundRect(-3.4, 0, 6.8, 12, 3.4); ctx.fill(); ctx.stroke();
-  ctx.fillStyle = '#ffd9b3'; ctx.beginPath(); ctx.arc(0, 13.5, 3.6, 0, 7); ctx.fill(); ctx.stroke();
-  ctx.translate(1, 14);
-  ctx.shadowColor = hv.glow; ctx.shadowBlur = 11;
-  ctx.strokeStyle = '#26320f'; ctx.lineWidth = 2.4;
-  if (G.school === 'blade') { // 金色長劍
-    ctx.fillStyle = '#8a6a2f'; ctx.fillRect(-1.6, -3, 3.2, 6);
-    ctx.fillStyle = hv.accent; ctx.fillRect(-6, 2.5, 12, 3.4);
-    ctx.fillStyle = '#ffe9a8';
-    ctx.beginPath(); ctx.moveTo(-3, 6); ctx.lineTo(3, 6); ctx.lineTo(0, 27); ctx.closePath(); ctx.fill(); ctx.stroke();
-  } else if (G.school === 'dagger') { // 綠光匕首
-    ctx.fillStyle = '#23282e'; ctx.fillRect(-1.6, -3, 3.2, 6);
-    ctx.fillStyle = '#a7f3c8';
-    ctx.beginPath(); ctx.moveTo(-2.8, 3); ctx.lineTo(2.8, 3); ctx.lineTo(0, 17); ctx.closePath(); ctx.fill(); ctx.stroke();
-  } else if (G.school === 'fire') { // 橘焰法杖
-    ctx.shadowBlur = 0; ctx.fillStyle = '#5a3a22'; ctx.fillRect(-1.7, -14, 3.4, 22);
-    ctx.shadowColor = hv.glow; ctx.shadowBlur = 13;
-    ctx.fillStyle = '#ffa02e'; ctx.beginPath(); ctx.arc(0, -19, 6.4, 0, 7); ctx.fill(); ctx.stroke();
-    ctx.fillStyle = '#fff3c4'; ctx.beginPath(); ctx.arc(-1.6, -21, 2.2, 0, 7); ctx.fill();
-  } else if (G.school === 'volt') { // 藍色水晶雷杖
-    ctx.shadowBlur = 0; ctx.fillStyle = '#3a3f4a'; ctx.fillRect(-1.7, -14, 3.4, 22);
-    ctx.shadowColor = hv.glow; ctx.shadowBlur = 13;
-    ctx.fillStyle = '#9fd8ff';
-    ctx.beginPath(); ctx.moveTo(0, -27); ctx.lineTo(5, -17); ctx.lineTo(0, -10); ctx.lineTo(-5, -17); ctx.closePath(); ctx.fill(); ctx.stroke();
-  } else if (G.school === 'rang') { // 紫色迴旋鏢
-    ctx.fillStyle = hv.glow;
-    ctx.beginPath(); ctx.arc(2, 4, 10.5, Math.PI*0.75, Math.PI*2.05); ctx.arc(2, 4, 5.4, Math.PI*2.05, Math.PI*0.75, true); ctx.closePath(); ctx.fill(); ctx.stroke();
-    ctx.fillStyle = '#e9d5ff'; ctx.beginPath(); ctx.arc(2, 4, 2.2, 0, 7); ctx.fill();
-  } else { // summon：青色喚靈杖
-    ctx.shadowBlur = 0; ctx.fillStyle = '#6b6259'; ctx.fillRect(-1.7, -12, 3.4, 20);
-    ctx.shadowColor = hv.glow; ctx.shadowBlur = 12;
-    ctx.fillStyle = hv.glow; ctx.beginPath(); ctx.arc(0, -16.5, 5, 0, 7); ctx.fill(); ctx.stroke();
-    ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(-1.5, -18.2, 1.6, 0, 7); ctx.fill();
-  }
-  ctx.restore();
-  ctx.shadowBlur = 0;
-  // 頭（大頭：半徑 16.5，與身體比例約 1:1.1，可愛但不誇張）
-  ctx.fillStyle = '#ffd9b3'; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 3.2;
-  ctx.beginPath(); ctx.arc(0, -15, 16.5, 0, 7); ctx.fill(); ctx.stroke();
-  // 兩側垂髮（貼著臉頰，對稱）
-  ctx.fillStyle = hv.hair; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 2.6;
-  ctx.beginPath(); ctx.roundRect(-17.5, -22, 6.5, 24, 3.2); ctx.roundRect(11, -22, 6.5, 24, 3.2); ctx.fill(); ctx.stroke();
-  if (G.school === 'fire') {
-    ctx.fillStyle = hv.accent;
-    ctx.beginPath(); ctx.roundRect(-17.5, -4, 6.5, 6, 3); ctx.roundRect(11, -4, 6.5, 6, 3); ctx.fill();
-  }
-  // 瀏海（齊瀏海蓋住額頭上緣）
-  ctx.fillStyle = hv.hair; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 2.6;
-  ctx.beginPath(); ctx.arc(0, -16.5, 16.2, Math.PI*1.08, Math.PI*1.92); ctx.quadraticCurveTo(10, -19.5, 5, -22.5); ctx.quadraticCurveTo(0, -19, -5, -22.5); ctx.quadraticCurveTo(-10, -19.5, -15.8, -14.5); ctx.closePath(); ctx.fill(); ctx.stroke();
-  // 五官：集中、對稱、大小適中（白眼底＋流派色虹膜＋瞳孔＋雙層高光）
-  [-1, 1].forEach(function(sd){
-    var ex = sd * 5.6;
-    ctx.fillStyle = '#ffffff'; ctx.strokeStyle = 'rgba(38,50,15,.35)'; ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.ellipse(ex, -13.5, 3.1, 3.9, 0, 0, 7); ctx.fill(); ctx.stroke();
-    ctx.fillStyle = hv.eye;
-    ctx.beginPath(); ctx.ellipse(ex, -13.2, 2.3, 3.1, 0, 0, 7); ctx.fill();
-    ctx.fillStyle = '#1a1210';
-    ctx.beginPath(); ctx.ellipse(ex, -12.8, 1.15, 1.6, 0, 0, 7); ctx.fill();
-    ctx.fillStyle = '#ffffff';
-    ctx.beginPath(); ctx.arc(ex - 0.9, -15.2, 1.05, 0, 7); ctx.fill();
-    ctx.beginPath(); ctx.arc(ex + 1, -11.2, 0.55, 0, 7); ctx.fill();
-  });
-  // 腮紅＋小嘴（友善表情）
-  ctx.fillStyle = 'rgba(255,120,150,.5)';
-  ctx.beginPath(); ctx.ellipse(-9.8, -8.6, 3.1, 1.8, 0, 0, 7); ctx.ellipse(9.8, -8.6, 3.1, 1.8, 0, 0, 7); ctx.fill();
-  ctx.strokeStyle = '#8a4b3a'; ctx.lineWidth = 1.7; ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.arc(0, -9.4, 2.6, 0.25*Math.PI, 0.75*Math.PI); ctx.stroke();
-  // 流派髮飾
-  ctx.lineWidth = 2.4;
-  if (G.school === 'blade') { // 高馬尾＋金色蝴蝶結
-    ctx.save(); ctx.translate(7, -29); ctx.rotate(0.5);
-    ctx.fillStyle = hv.hair; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 2.6;
-    ctx.beginPath(); ctx.roundRect(-3.4, -2, 6.8, 21, 3.4); ctx.fill(); ctx.stroke(); ctx.restore();
-    ctx.fillStyle = hv.accent; ctx.strokeStyle = '#26320f';
-    ctx.beginPath(); ctx.moveTo(3.5, -29.5); ctx.lineTo(-3.5, -33.5); ctx.lineTo(-3, -25.5); ctx.closePath(); ctx.fill(); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(4.5, -29.5); ctx.lineTo(11, -32.5); ctx.lineTo(10.4, -25); ctx.closePath(); ctx.fill(); ctx.stroke();
-    ctx.beginPath(); ctx.arc(4, -29.3, 2.1, 0, 7); ctx.fill(); ctx.stroke();
-  } else if (G.school === 'dagger') { // 兜帽＋額前綠寶石
-    ctx.fillStyle = hv.armor; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 2.8;
-    ctx.beginPath(); ctx.arc(0, -17.5, 17.2, Math.PI*1.02, Math.PI*1.98); ctx.quadraticCurveTo(0, -24, -16.8, -15.5); ctx.closePath(); ctx.fill(); ctx.stroke();
-    ctx.save(); ctx.shadowColor = hv.glow; ctx.shadowBlur = 8;
-    ctx.fillStyle = hv.glow; ctx.beginPath(); ctx.arc(0, -26.5, 2.6, 0, 7); ctx.fill(); ctx.restore();
-  } else if (G.school === 'fire') { // 火焰呆毛
-    ctx.save(); ctx.shadowColor = hv.glow; ctx.shadowBlur = 9;
-    ctx.fillStyle = hv.accent; ctx.strokeStyle = '#26320f';
-    ctx.beginPath(); ctx.moveTo(0, -40); ctx.quadraticCurveTo(5.5, -33, 3, -28.5); ctx.quadraticCurveTo(0, -31, -3, -28.5); ctx.quadraticCurveTo(-5.5, -33, 0, -40); ctx.fill(); ctx.stroke();
-    ctx.restore();
-  } else if (G.school === 'volt') { // 金邊髮帶＋藍水晶
-    ctx.strokeStyle = hv.accent; ctx.lineWidth = 3.4;
-    ctx.beginPath(); ctx.arc(0, -15.5, 15.6, Math.PI*1.18, Math.PI*1.82); ctx.stroke();
-    ctx.save(); ctx.shadowColor = hv.glow; ctx.shadowBlur = 8;
-    ctx.fillStyle = '#9fd8ff'; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 1.8;
-    ctx.beginPath(); ctx.moveTo(0, -33.5); ctx.lineTo(3.2, -28.5); ctx.lineTo(0, -24.8); ctx.lineTo(-3.2, -28.5); ctx.closePath(); ctx.fill(); ctx.stroke();
-    ctx.restore();
-  } else if (G.school === 'rang') { // 精靈耳＋羽毛
-    ctx.fillStyle = '#ffd9b3'; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 2.2;
-    ctx.beginPath(); ctx.moveTo(-15.5, -19); ctx.lineTo(-22.5, -22.5); ctx.lineTo(-15.8, -14.5); ctx.closePath(); ctx.fill(); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(15.5, -19); ctx.lineTo(22.5, -22.5); ctx.lineTo(15.8, -14.5); ctx.closePath(); ctx.fill(); ctx.stroke();
-    ctx.save(); ctx.translate(10.5, -29); ctx.rotate(0.55);
-    ctx.fillStyle = '#9db38a'; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.ellipse(0, 0, 2.6, 6.4, 0, 0, 7); ctx.fill(); ctx.stroke(); ctx.restore();
-  } else { // summon：小圓帽＋符紙
-    ctx.fillStyle = hv.armor; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 2.6;
-    ctx.beginPath(); ctx.ellipse(0, -29.5, 10.5, 3.6, 0, 0, 7); ctx.fill(); ctx.stroke();
-    ctx.beginPath(); ctx.arc(0, -29.5, 7.6, Math.PI, Math.PI*2); ctx.closePath(); ctx.fill(); ctx.stroke();
-    ctx.save(); ctx.shadowColor = hv.glow; ctx.shadowBlur = 7;
-    ctx.fillStyle = hv.glow; ctx.beginPath(); ctx.moveTo(5.5, -36.5); ctx.lineTo(8, -31.5); ctx.lineTo(3, -31.5); ctx.closePath(); ctx.fill(); ctx.restore();
-    ctx.fillStyle = '#f5efdd'; ctx.strokeStyle = '#26320f'; ctx.lineWidth = 1.6;
-    ctx.fillRect(11.8, -27, 4.6, 8.5);
-    ctx.strokeStyle = 'rgba(38,50,15,.55)'; ctx.beginPath(); ctx.moveTo(12.6, -24); ctx.lineTo(15.6, -24); ctx.moveTo(12.6, -21.5); ctx.lineTo(15.6, -21.5); ctx.stroke();
-  }
-  ctx.restore();
-  // 傷害數字
-  ctx.textAlign = 'center';
-  G.dmgNums.forEach(function(n){
-    ctx.font = '900 ' + (n.crit ? 19 : 14) + 'px sans-serif';
-    ctx.globalAlpha = Math.min(1, n.t/0.3);
-    ctx.lineWidth = 3.5; ctx.strokeStyle = '#26320f';
-    var tx = SX(n.x), ty = SY(n.y);
-    ctx.strokeText(n.v, tx, ty);
-    ctx.fillStyle = n.crit ? '#fbbf24' : '#ffffff';
-    ctx.fillText(n.v, tx, ty);
-  });
-  ctx.globalAlpha = 1;
-  // 剩餘時間進度（頂部細條）
-  ctx.fillStyle = 'rgba(38,50,15,.85)'; ctx.fillRect(0, VH-6, VW, 6);
-  ctx.fillStyle = '#ffc21f'; ctx.fillRect(0, VH-6, VW * Math.min(1, G.time/600), 6);
+  // 剩餘時間進度（頂部細條改畫在覆蓋層底部）
+  if (fxctx) { fxctx.fillStyle = 'rgba(38,50,15,.85)'; fxctx.fillRect(0, VH - 6, VW, 6); fxctx.fillStyle = '#ffc21f'; fxctx.fillRect(0, VH - 6, VW * Math.min(1, G.time / 600), 6); }
 }
 function loop(ts){
   if (!G || !G.running) return;
